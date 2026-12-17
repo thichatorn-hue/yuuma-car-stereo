@@ -6,11 +6,17 @@ import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -28,26 +34,185 @@ public class MainActivity extends Activity {
     private final int bg = Color.rgb(9, 14, 22);
     private final int panel = Color.rgb(20, 29, 42);
     private final int cyan = Color.rgb(0, 210, 230);
-    
+
     private String deviceName = "YUUMA CAR STEREO";
     private TextView nameView, statusView, songView, artistView;
     private LinearLayout root;
     private BluetoothAdapter bluetoothAdapter;
-    
+
     private BluetoothProfile a2dpSinkProfile;
-    private boolean isSinkConnected = false;
+    private boolean isSinkProxyBound = false;
+
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus = false;
+
+    private volatile boolean keepAliveRunning = false;
+    private Thread keepAliveThread;
+    private AudioTrack keepAliveTrack;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(bg);
         getWindow().setNavigationBarColor(bg);
-        
+
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
 
         checkAndRequestPermissions();
         buildHome();
+        requestSinkAudioFocus();
+        startAudioKeepAlive();
         initAdvancedBluetoothSink();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        requestSinkAudioFocus();
+        startAudioKeepAlive();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopAudioKeepAlive();
+        releaseSinkAudioFocus();
+        if (bluetoothAdapter != null && a2dpSinkProfile != null) {
+            try {
+                bluetoothAdapter.closeProfileProxy(11, a2dpSinkProfile);
+            } catch (Exception e) {
+                Log.w(TAG, "Error closing A2DP Sink profile proxy", e);
+            }
+        }
+        super.onDestroy();
+    }
+
+    private void requestSinkAudioFocus() {
+        if (audioManager == null || hasAudioFocus) return;
+
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(focusChange -> {
+                        Log.d(TAG, "AudioFocus changed: " + focusChange);
+                        if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                            hasAudioFocus = true;
+                            startAudioKeepAlive();
+                        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS
+                                || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            hasAudioFocus = false;
+                        }
+                    })
+                    .build();
+
+            int result = audioManager.requestAudioFocus(audioFocusRequest);
+            hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            Log.d(TAG, "requestAudioFocus (API 26+) result: " + result);
+        } else {
+            @SuppressWarnings("deprecation")
+            int result = audioManager.requestAudioFocus(
+                    focusChange -> Log.d(TAG, "Legacy AudioFocus changed: " + focusChange),
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+            );
+            hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            Log.d(TAG, "Legacy requestAudioFocus result: " + result);
+        }
+    }
+
+    private void releaseSinkAudioFocus() {
+        if (audioManager == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        } else {
+            @SuppressWarnings("deprecation")
+            int ignored = audioManager.abandonAudioFocus(null);
+        }
+        hasAudioFocus = false;
+    }
+
+    private void startAudioKeepAlive() {
+        if (keepAliveRunning) return;
+        keepAliveRunning = true;
+
+        keepAliveThread = new Thread(() -> {
+            final int sampleRate = 44100;
+            final int channelConfig = AudioFormat.CHANNEL_OUT_STEREO;
+            final int audioFormat = AudioFormat.ENCODING_PCM_16BIT;
+            int minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelConfig, audioFormat);
+            if (minBuffer <= 0) minBuffer = 4096;
+
+            try {
+                AudioTrack track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(audioFormat)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(channelConfig)
+                                .build())
+                        .setBufferSizeInBytes(minBuffer * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+
+                keepAliveTrack = track;
+                track.setVolume(0.0f);
+                track.play();
+
+                byte[] silentChunk = new byte[minBuffer];
+                while (keepAliveRunning && !isFinishing()) {
+                    int written = track.write(silentChunk, 0, silentChunk.length);
+                    if (written < 0) {
+                        Log.w(TAG, "AudioTrack keep-alive write error: " + written);
+                        break;
+                    }
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to start AudioTrack keep-alive", e);
+            } finally {
+                stopAudioTrackInternal();
+            }
+        }, "SinkAudioKeepAlive");
+
+        keepAliveThread.setDaemon(true);
+        keepAliveThread.start();
+    }
+
+    private void stopAudioKeepAlive() {
+        keepAliveRunning = false;
+        if (keepAliveThread != null) {
+            keepAliveThread.interrupt();
+            keepAliveThread = null;
+        }
+        stopAudioTrackInternal();
+    }
+
+    private void stopAudioTrackInternal() {
+        if (keepAliveTrack != null) {
+            try {
+                if (keepAliveTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                    keepAliveTrack.stop();
+                }
+                keepAliveTrack.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Error releasing AudioTrack keep-alive", e);
+            }
+            keepAliveTrack = null;
+        }
     }
 
     private void checkAndRequestPermissions() {
@@ -110,7 +275,7 @@ public class MainActivity extends Activity {
         root = column();
         root.setBackgroundColor(bg);
         pad(root, 20, 22);
-        
+
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         setContentView(scroll);
@@ -134,7 +299,7 @@ public class MainActivity extends Activity {
         bt.setGravity(Gravity.CENTER);
         bt.setPadding(0, 26, 0, 8);
         root.addView(bt);
-        
+
         statusView = text("Initializing Bluetooth Stack...", 12, Color.LTGRAY, false);
         statusView.setGravity(Gravity.CENTER);
         root.addView(statusView);
@@ -142,7 +307,7 @@ public class MainActivity extends Activity {
         LinearLayout card = column();
         card.setBackground(bg(panel, 28));
         pad(card, 22, 24);
-        
+
         LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
         cp.topMargin = 28;
         root.addView(card, cp);
@@ -156,7 +321,7 @@ public class MainActivity extends Activity {
         songView.setPadding(0, 12, 0, 4);
         card.addView(songView);
 
-        artistView = text("Advanced Reflection Profile Active", 12, Color.LTGRAY, false);
+        artistView = text("AudioFocus + Sink Keep-Alive Active", 12, Color.LTGRAY, false);
         artistView.setGravity(Gravity.CENTER);
         card.addView(artistView);
 
@@ -181,15 +346,17 @@ public class MainActivity extends Activity {
             statusView.setText("Bluetooth not supported");
             return;
         }
-        
+
         statusView.setText("Binding A2DP Sink Proxy...");
         try {
             bluetoothAdapter.getProfileProxy(this, new BluetoothProfile.ServiceListener() {
                 @Override
                 public void onServiceConnected(int profile, BluetoothProfile proxy) {
                     a2dpSinkProfile = proxy;
-                    isSinkConnected = true;
-                    statusView.setText("Sink Proxy Connected");
+                    isSinkProxyBound = true;
+                    requestSinkAudioFocus();
+                    startAudioKeepAlive();
+                    statusView.setText("Sink Proxy Connected (Focus: " + (hasAudioFocus ? "ON" : "REQ") + ")");
                     songView.setText("Ready to Receive Stream");
                     Log.d(TAG, "A2DP Sink proxy connected successfully.");
                 }
@@ -197,7 +364,7 @@ public class MainActivity extends Activity {
                 @Override
                 public void onServiceDisconnected(int profile) {
                     a2dpSinkProfile = null;
-                    isSinkConnected = false;
+                    isSinkProxyBound = false;
                     statusView.setText("Sink Proxy Disconnected");
                     Log.d(TAG, "A2DP Sink proxy disconnected.");
                 }
@@ -215,7 +382,7 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 20);
             return;
         }
-        
+
         Set<BluetoothDevice> pairedDevices = bluetoothAdapter.getBondedDevices();
         if (pairedDevices != null && !pairedDevices.isEmpty()) {
             StringBuilder sb = new StringBuilder("Paired Devices:\n");
@@ -230,7 +397,10 @@ public class MainActivity extends Activity {
     }
 
     private void toggleStreamPlayback() {
-        if (!isSinkConnected || a2dpSinkProfile == null) {
+        requestSinkAudioFocus();
+        startAudioKeepAlive();
+
+        if (!isSinkProxyBound || a2dpSinkProfile == null) {
             info("A2DP Sink profile is not connected or restricted.");
             return;
         }
@@ -239,15 +409,15 @@ public class MainActivity extends Activity {
             Method getConnectedDevices = a2dpSinkProfile.getClass().getMethod("getConnectedDevices");
             @SuppressWarnings("unchecked")
             List<BluetoothDevice> devices = (List<BluetoothDevice>) getConnectedDevices.invoke(a2dpSinkProfile);
-            
+
             if (devices != null && !devices.isEmpty()) {
                 BluetoothDevice device = devices.get(0);
                 songView.setText("Streaming: " + device.getName());
-                artistView.setText("Active Audio Connection");
+                artistView.setText("AudioFocus: " + (hasAudioFocus ? "Granted" : "Pending"));
                 info("Connected Stream Device: " + device.getName());
             } else {
                 songView.setText("No Active Stream");
-                artistView.setText("No active stream device");
+                artistView.setText("AudioFocus: " + (hasAudioFocus ? "Granted" : "Pending"));
                 info("No device is currently streaming audio via Sink.");
             }
         } catch (Exception e) {
@@ -259,7 +429,7 @@ public class MainActivity extends Activity {
     private void showSettings() {
         LinearLayout box = column();
         pad(box, 24, 8);
-        
+
         final EditText input = new EditText(this);
         input.setSingleLine(true);
         input.setText(deviceName);
@@ -276,7 +446,7 @@ public class MainActivity extends Activity {
                     nameView.setText(deviceName);
                 }
             })
-            .setNeutralButton("Bluetooth settings", (dialog, which) -> 
+            .setNeutralButton("Bluetooth settings", (dialog, which) ->
                 startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
             .setNegativeButton("Close", null)
             .show();
